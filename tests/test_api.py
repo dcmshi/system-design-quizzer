@@ -119,7 +119,7 @@ def test_hit_rate_updates_after_quiz_session_answer(app_client):
     from quizzer.storage.session_repo import SessionRepository
     from quizzer.storage.question_repo import QuestionRepository
 
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     session_svc = QuizSessionService(
         session_repo=SessionRepository(conn),
         question_repo=QuestionRepository(conn),
@@ -147,7 +147,7 @@ def test_hit_rate_wrong_answer(app_client):
     from quizzer.storage.session_repo import SessionRepository
     from quizzer.storage.question_repo import QuestionRepository
 
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     session_svc = QuizSessionService(
         session_repo=SessionRepository(conn),
         question_repo=QuestionRepository(conn),
@@ -374,7 +374,7 @@ def test_quiz_multi_document_filter(app_client):
     """Passing two document_id params returns questions from both documents."""
     client, q_id, doc_id = app_client
     # Access the underlying connection via the service
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     doc_id2 = str(ULID())
     chunk_id2 = str(ULID())
@@ -453,6 +453,7 @@ def test_export_csv(app_client):
     reader = _csv.DictReader(io.StringIO(resp.text))
     rows = list(reader)
     assert len(rows) >= 1
+    assert reader.fieldnames is not None
     assert "option_a" in reader.fieldnames
     assert "option_d" in reader.fieldnames
     assert rows[0]["id"] == q_id
@@ -500,7 +501,7 @@ def test_import_skips_duplicates(app_client):
 
 def test_import_creates_synthetic_chunks(app_client):
     client, _, doc_id = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     new_q_id = str(ULID())
     new_chunk_id = str(ULID())
@@ -715,7 +716,7 @@ def test_weak_count_and_session_after_wrong_answer(quiz_session_client):
     from quizzer.storage.session_repo import SessionRepository
     from quizzer.storage.question_repo import QuestionRepository
 
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     session_svc = QuizSessionService(
         session_repo=SessionRepository(conn),
         question_repo=QuestionRepository(conn),
@@ -755,7 +756,7 @@ def test_near_duplicates_empty_with_single_question(app_client):
 def test_near_duplicates_detects_similar_questions(app_client, tmp_path):
     """Two nearly identical questions should be flagged."""
     client, q_id, _ = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     # Seed a second question with very similar text
     q2_id = str(ULID())
@@ -791,7 +792,7 @@ def test_near_duplicates_detects_similar_questions(app_client, tmp_path):
 def test_near_duplicates_excludes_rejected(app_client):
     """Rejected questions must not appear in similarity results."""
     client, q_id, _ = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
     doc_id = conn.execute("SELECT id FROM documents LIMIT 1").fetchone()["id"]

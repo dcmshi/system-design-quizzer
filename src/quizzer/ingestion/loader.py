@@ -11,9 +11,10 @@ from quizzer.ingestion.models import Document
 def load_document(path: Path) -> Document:
     post = frontmatter.load(str(path))
 
-    title: str = post.get("title", path.stem.replace("-", " ").title())
-    source: str = post.get("source", "unknown")
-    tags: list[str] = post.get("tags", [])
+    # Frontmatter values are arbitrary YAML; Document validates their types.
+    title = post.get("title", path.stem.replace("-", " ").title())
+    source = post.get("source", "unknown")
+    tags = post.get("tags", [])
 
     content = clean_text(post.content)
 
@@ -22,11 +23,13 @@ def load_document(path: Path) -> Document:
     except ValueError:
         relative_path = str(path)
 
-    return Document(
-        id=str(ULID()),
-        title=title,
-        source=source,
-        content=content,
-        tags=tags if isinstance(tags, list) else [tags],
-        source_path=relative_path,
+    return Document.model_validate(
+        {
+            "id": str(ULID()),
+            "title": title,
+            "source": source,
+            "content": content,
+            "tags": tags if isinstance(tags, list) else [tags],
+            "source_path": relative_path,
+        }
     )

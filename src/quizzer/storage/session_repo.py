@@ -34,7 +34,10 @@ class SessionRepository:
             ),
         )
         self._conn.commit()
-        return self.get_session(id)
+        session = self.get_session(id)
+        if session is None:
+            raise RuntimeError(f"Quiz session {id} not found after insert")
+        return session
 
     def finish_session(self, session_id: str, finished_at: str) -> bool:
         cur = self._conn.execute(

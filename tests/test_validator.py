@@ -1,3 +1,5 @@
+from typing import Any
+
 import pytest
 
 from quizzer.generation.models import RawMCQ
@@ -7,7 +9,7 @@ from quizzer.validation.schema_validator import validate_mcq
 
 
 def _make_mcq(**overrides) -> RawMCQ:
-    base = dict(
+    base: dict[str, Any] = dict(
         question="What is the main advantage of consistent hashing?",
         options=[
             "Minimizes data replication",
