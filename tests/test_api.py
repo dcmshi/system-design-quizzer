@@ -119,7 +119,7 @@ def test_quiz_sample_still_withholds_the_correct_answer(app_client):
 def test_search_treats_percent_as_literal(app_client):
     """A '%' in the query must match literally, not act as a LIKE wildcard."""
     client, _, doc_id = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
 
     def _add(qid, text, fp):
@@ -148,7 +148,7 @@ def test_list_questions_ordering_stable_on_created_at_ties(app_client):
     """Equal created_at (common after imports) must fall back to id order,
     not arbitrary scan order, so pagination windows don't overlap or skip."""
     client, _, doc_id = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
     tied_at = "2099-01-01T00:00:00+00:00"
 
@@ -195,7 +195,7 @@ def test_hit_rate_updates_after_quiz_session_answer(app_client):
     from quizzer.storage.session_repo import SessionRepository
     from quizzer.storage.question_repo import QuestionRepository
 
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     session_svc = QuizSessionService(
         session_repo=SessionRepository(conn),
         question_repo=QuestionRepository(conn),
@@ -223,7 +223,7 @@ def test_hit_rate_wrong_answer(app_client):
     from quizzer.storage.session_repo import SessionRepository
     from quizzer.storage.question_repo import QuestionRepository
 
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     session_svc = QuizSessionService(
         session_repo=SessionRepository(conn),
         question_repo=QuestionRepository(conn),
@@ -363,7 +363,7 @@ def test_edit_question_refreshes_fingerprint(app_client):
         "difficulty": "medium",
     })
 
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     row = conn.execute("SELECT fingerprint FROM questions WHERE id = ?", (q_id,)).fetchone()
     assert row["fingerprint"] == fingerprint(new_text)
 
@@ -373,7 +373,7 @@ def test_edit_question_colliding_with_existing_returns_409(app_client):
     from quizzer.validation.duplicate_detector import fingerprint
 
     client, q_id, doc_id = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     _insert_question(conn, doc_id, "What is sharding?", fingerprint("What is sharding?"))
 
     resp = client.put(f"/api/v1/questions/{q_id}", json={
@@ -491,7 +491,7 @@ def test_quiz_multi_document_filter(app_client):
     """Passing two document_id params returns questions from both documents."""
     client, q_id, doc_id = app_client
     # Access the underlying connection via the service
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     doc_id2 = str(ULID())
     chunk_id2 = str(ULID())
@@ -571,6 +571,7 @@ def test_export_csv(app_client):
     reader = _csv.DictReader(io.StringIO(resp.text))
     rows = list(reader)
     assert len(rows) >= 1
+    assert reader.fieldnames is not None
     assert "option_a" in reader.fieldnames
     assert "option_d" in reader.fieldnames
     assert rows[0]["id"] == q_id
@@ -709,7 +710,7 @@ def test_import_remaps_documents_by_source_path(app_client):
 
 def test_import_creates_synthetic_chunks(app_client):
     client, _, doc_id = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     new_q_id = str(ULID())
     new_chunk_id = str(ULID())
@@ -953,7 +954,7 @@ def test_answer_for_question_outside_session_is_rejected(quiz_session_client):
     session_id = client.post("/api/v1/quiz/sessions", json={"n": 5}).json()["session_id"]
 
     # Inserted after the session started, so it is not part of the session.
-    conn = deps_module._quiz_session_service._questions._conn
+    conn = deps_module.get_quiz_session_service()._questions._conn
     outsider = _insert_question(conn, doc_id, "Outsider question?", "fp_outsider_quiz")
 
     resp = client.post(
@@ -970,7 +971,7 @@ def test_answer_for_question_outside_session_is_rejected(quiz_session_client):
 def test_legacy_session_without_question_ids_still_accepts_answers(quiz_session_client):
     """Sessions created before the question_ids column existed must keep working."""
     client, q_id, _ = quiz_session_client
-    conn = deps_module._quiz_session_service._questions._conn
+    conn = deps_module.get_quiz_session_service()._questions._conn
     legacy_id = str(ULID())
     conn.execute(
         "INSERT INTO quiz_sessions (id, question_count, started_at) VALUES (?, ?, ?)",
@@ -1008,7 +1009,7 @@ def test_weak_count_and_session_after_wrong_answer(quiz_session_client):
     from quizzer.storage.session_repo import SessionRepository
     from quizzer.storage.question_repo import QuestionRepository
 
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     session_svc = QuizSessionService(
         session_repo=SessionRepository(conn),
         question_repo=QuestionRepository(conn),
@@ -1048,7 +1049,7 @@ def test_near_duplicates_empty_with_single_question(app_client):
 def test_near_duplicates_detects_similar_questions(app_client, tmp_path):
     """Two nearly identical questions should be flagged."""
     client, q_id, _ = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     # Seed a second question with very similar text
     q2_id = str(ULID())
@@ -1084,7 +1085,7 @@ def test_near_duplicates_detects_similar_questions(app_client, tmp_path):
 def test_near_duplicates_excludes_rejected(app_client):
     """Rejected questions must not appear in similarity results."""
     client, q_id, _ = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
 
     chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
     doc_id = conn.execute("SELECT id FROM documents LIMIT 1").fetchone()["id"]
@@ -1116,7 +1117,7 @@ def test_near_duplicates_excludes_rejected(app_client):
 def test_near_duplicates_matches_naive_allpairs(app_client):
     """The inverted-index scan must return exactly what a naive O(n^2) scan would."""
     client, seed_q, doc_id = app_client
-    conn = deps_module._service.questions._conn
+    conn = deps_module.get_service().questions._conn
     chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
 
     texts = [
@@ -1141,7 +1142,7 @@ def test_near_duplicates_matches_naive_allpairs(app_client):
     from quizzer.quiz.service import _jaccard, _tokenize
 
     threshold = 0.3
-    rows = deps_module._service.questions.get_texts_for_similarity(None)
+    rows = deps_module.get_service().questions.get_texts_for_similarity(None)
     toks = [(r["id"], _tokenize(r["question"])) for r in rows]
     naive = set()
     for i in range(len(toks)):
@@ -1150,7 +1151,7 @@ def test_near_duplicates_matches_naive_allpairs(app_client):
             if sim >= threshold:
                 naive.add((frozenset({toks[i][0], toks[j][0]}), round(sim, 3)))
 
-    got = deps_module._service.find_near_duplicates(threshold, None)
+    got = deps_module.get_service().find_near_duplicates(threshold, None)
     got_set = {(frozenset({p["id_a"], p["id_b"]}), p["similarity"]) for p in got}
     assert got_set == naive
     assert len(got) == len(got_set)  # no duplicate pairs

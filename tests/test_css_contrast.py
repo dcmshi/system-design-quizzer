@@ -100,6 +100,7 @@ def test_the_dark_palette_is_declared_to_the_browser():
     """Without color-scheme, UA-painted chrome (scrollbars, select popups,
     date pickers) renders light against a dark page."""
     root = re.search(r":root\s*\{(.*?)\}", APP_CSS.read_text(encoding="utf-8"), re.S)
+    assert root is not None
     assert "color-scheme: dark" in root.group(1)
 
 

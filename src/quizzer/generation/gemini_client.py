@@ -62,7 +62,10 @@ class GeminiClient:
                         response_mime_type="application/json",
                     ),
                 )
-                return response.text
+                # text is None when a candidate is blocked or empty. Return ""
+                # so the parser yields no questions and GenerationResult (whose
+                # raw_response is a str) can still be built.
+                return response.text or ""
             except Exception as exc:
                 if not _is_rate_limit(exc) or attempt >= self._max_retries:
                     raise

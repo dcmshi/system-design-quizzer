@@ -19,7 +19,7 @@ def _question_count(word_count: int) -> int:
     return 3
 
 
-def _parse_questions(raw: str, chunk_id: str) -> list[RawMCQ]:
+def _parse_questions(raw: str | None, chunk_id: str) -> list[RawMCQ]:
     """Attempt 3-layer parse: direct → regex extract → give up."""
     # The LLM boundary is untrusted: Gemini returns None when a candidate is
     # blocked or empty, and Ollama can return an empty body. Bail cleanly.
