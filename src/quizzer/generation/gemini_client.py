@@ -56,11 +56,7 @@ class GeminiClient:
                         response_mime_type="application/json",
                     ),
                 )
-                text = response.text
-                if text is None:
-                    # e.g. the response was blocked or had no text parts
-                    raise RuntimeError("Gemini response contained no text")
-                return text
+                return response.text
             except Exception as exc:
                 if not _is_rate_limit(exc) or attempt >= self._max_retries:
                     raise

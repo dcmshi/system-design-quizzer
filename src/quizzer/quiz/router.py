@@ -327,8 +327,6 @@ def edit_question(
     if not updated:
         raise HTTPException(status_code=404, detail="Question not found")
     q = svc.get_question(question_id)
-    if q is None:
-        raise HTTPException(status_code=404, detail="Question not found")
     return QuestionDetail(**q)
 
 
