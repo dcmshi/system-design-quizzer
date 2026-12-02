@@ -10,7 +10,6 @@ import pytest
 from fastapi.testclient import TestClient
 
 from quizzer.database import init_db, get_connection
-from quizzer.generation.base import LLMClient
 from quizzer.quiz import deps as deps_module
 from quizzer.quiz.app import create_app
 from quizzer.quiz.service import QuizService
@@ -92,6 +91,83 @@ def test_list_questions(app_client):
     data = resp.json()
     assert data["total"] >= 1
     assert any(q["id"] == q_id for q in data["items"])
+
+
+def test_list_questions_includes_answer_and_provenance(app_client):
+    """The review UI renders a card straight from the list row, so the answer,
+    provenance and hit-rate fields must all be present without a second call."""
+    client, q_id, _ = app_client
+    item = next(q for q in client.get("/api/v1/questions").json()["items"] if q["id"] == q_id)
+
+    assert item["correct_index"] == 1
+    assert item["explanation"].startswith("Consistent hashing distributes load")
+    assert item["model"] == "test-model"
+    assert item["prompt_version"] == "v1"
+    assert item["times_answered"] == 0
+    assert item["times_correct"] == 0
+    assert item["hit_rate"] is None
+
+
+def test_quiz_sample_still_withholds_the_correct_answer(app_client):
+    """Enriching the review list must not leak correct_index to the quiz."""
+    client, _, _ = app_client
+    for question in client.get("/api/v1/quiz?n=1").json()["questions"]:
+        assert "correct_index" not in question
+        assert "explanation" not in question
+
+
+def test_search_treats_percent_as_literal(app_client):
+    """A '%' in the query must match literally, not act as a LIKE wildcard."""
+    client, _, doc_id = app_client
+    conn = deps_module._service.questions._conn
+    chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
+
+    def _add(qid, text, fp):
+        conn.execute(
+            "INSERT INTO questions (id, question, options, correct_index, explanation, difficulty, "
+            "source_document_id, source_chunk_id, status, fingerprint, model, prompt_version, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (qid, text, json.dumps(["A", "B", "C", "D"]), 0, "neutral explanation text here.",
+             "easy", doc_id, chunk_id, "generated", fp, "m", "v1",
+             datetime.now(timezone.utc).isoformat()),
+        )
+
+    a_id, b_id = str(ULID()), str(ULID())
+    _add(a_id, "cache ratio 50% today", "fp_literal_pct_a")   # contains literal "50%"
+    _add(b_id, "cache ratio 5000 today", "fp_literal_pct_b")  # contains "50" but not "50%"
+    conn.commit()
+
+    resp = client.get("/api/v1/questions?q=50%25")  # %25 == '%' url-encoded
+    assert resp.status_code == 200
+    ids = {q["id"] for q in resp.json()["items"]}
+    assert a_id in ids       # literal "50%" match
+    assert b_id not in ids   # would match only if '%' were a wildcard
+
+
+def test_list_questions_ordering_stable_on_created_at_ties(app_client):
+    """Equal created_at (common after imports) must fall back to id order,
+    not arbitrary scan order, so pagination windows don't overlap or skip."""
+    client, _, doc_id = app_client
+    conn = deps_module._service.questions._conn
+    chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
+    tied_at = "2099-01-01T00:00:00+00:00"
+
+    def _add(qid, fp):
+        conn.execute(
+            "INSERT INTO questions (id, question, options, correct_index, explanation, difficulty, "
+            "source_document_id, source_chunk_id, status, fingerprint, model, prompt_version, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (qid, f"Tie question {qid}?", json.dumps(["A", "B", "C", "D"]), 0,
+             "A neutral explanation for the tie test.", "easy", doc_id, chunk_id,
+             "generated", fp, "m", "v1", tied_at),
+        )
+
+    _add("ZZZ_TIE", "fp_tie_z")  # inserted first, sorts last by id
+    _add("AAA_TIE", "fp_tie_a")  # inserted second, sorts first by id
+    conn.commit()
+
+    ids = [q["id"] for q in client.get("/api/v1/questions?limit=200").json()["items"]]
+    assert ids.index("AAA_TIE") < ids.index("ZZZ_TIE")
 
 
 def test_get_question_no_answer(app_client):
@@ -272,6 +348,47 @@ def test_edit_question_not_found(app_client):
     assert resp.status_code == 404
 
 
+def test_edit_question_refreshes_fingerprint(app_client):
+    """The dedup fingerprint must track the edited wording, otherwise a later
+    ingest can insert a duplicate of the edited question."""
+    from quizzer.validation.duplicate_detector import fingerprint
+
+    client, q_id, _ = app_client
+    new_text = "How does a reverse proxy differ from a forward proxy?"
+    client.put(f"/api/v1/questions/{q_id}", json={
+        "question": new_text,
+        "options": ["Opt A", "Opt B", "Opt C", "Opt D"],
+        "correct_index": 1,
+        "explanation": "A reverse proxy fronts servers; a forward proxy fronts clients.",
+        "difficulty": "medium",
+    })
+
+    conn = deps_module._service.questions._conn
+    row = conn.execute("SELECT fingerprint FROM questions WHERE id = ?", (q_id,)).fetchone()
+    assert row["fingerprint"] == fingerprint(new_text)
+
+
+def test_edit_question_colliding_with_existing_returns_409(app_client):
+    """Editing a question to duplicate another question's text must be rejected."""
+    from quizzer.validation.duplicate_detector import fingerprint
+
+    client, q_id, doc_id = app_client
+    conn = deps_module._service.questions._conn
+    _insert_question(conn, doc_id, "What is sharding?", fingerprint("What is sharding?"))
+
+    resp = client.put(f"/api/v1/questions/{q_id}", json={
+        "question": "What is sharding?",  # collides with other_id
+        "options": ["Opt A", "Opt B", "Opt C", "Opt D"],
+        "correct_index": 0,
+        "explanation": "This edit would duplicate an existing question.",
+        "difficulty": "easy",
+    })
+    assert resp.status_code == 409
+    # Original question unchanged
+    detail = client.get(f"/api/v1/questions/{q_id}").json()
+    assert detail["question"] != "What is sharding?"
+
+
 def test_reject_status(app_client):
     client, q_id, _ = app_client
     resp = client.patch(f"/api/v1/questions/{q_id}/status", json={"status": "rejected"})
@@ -449,7 +566,8 @@ def test_export_csv(app_client):
     resp = client.get("/api/v1/questions/export?format=csv")
     assert resp.status_code == 200
     assert "text/csv" in resp.headers["content-type"]
-    import csv as _csv, io
+    import csv as _csv
+    import io
     reader = _csv.DictReader(io.StringIO(resp.text))
     rows = list(reader)
     assert len(rows) >= 1
@@ -465,6 +583,19 @@ def test_export_status_filter(app_client):
     data = resp.json()
     # Seeded question has status='generated', so approved filter returns empty
     assert data["questions"] == []
+
+
+def test_export_rejected_when_explicitly_requested(app_client):
+    """Rejected questions are excluded by default, but an explicit
+    status=rejected filter must return them, not an empty set."""
+    client, q_id, _ = app_client
+    client.patch(f"/api/v1/questions/{q_id}/status", json={"status": "rejected"})
+
+    default_export = client.get("/api/v1/questions/export").json()
+    assert all(q["id"] != q_id for q in default_export["questions"])
+
+    rejected_export = client.get("/api/v1/questions/export?status=rejected").json()
+    assert any(q["id"] == q_id for q in rejected_export["questions"])
 
 
 def test_import_roundtrip(app_client):
@@ -496,6 +627,84 @@ def test_import_skips_duplicates(app_client):
     r2 = client.post("/api/v1/questions/import", json=payload).json()
     assert r2["skipped"] == 1
     assert r2["imported"] == 0
+
+
+def test_import_rejects_wrong_option_count(app_client):
+    """A payload with != 4 options must be rejected (422), not stored as a landmine."""
+    client, _, doc_id = app_client
+    payload = {
+        "version": "1",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "documents": [],
+        "questions": [
+            {
+                "id": str(ULID()),
+                "question": "Only three options?",
+                "options": ["A", "B", "C"],  # invalid — must be exactly 4
+                "correct_index": 0,
+                "explanation": "x" * 60,
+                "difficulty": "easy",
+                "source_document_id": doc_id,
+                "source_chunk_id": str(ULID()),
+                "status": "generated",
+                "fingerprint": "fp_bad_option_count",
+                "model": "m",
+                "prompt_version": "v1",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+    resp = client.post("/api/v1/questions/import", json=payload)
+    assert resp.status_code == 422
+
+
+def test_import_remaps_documents_by_source_path(app_client):
+    """Importing an export from another machine — where the same article was
+    ingested under a different document id — must remap questions onto the
+    existing document instead of failing every FK check."""
+    client, _, doc_id = app_client
+
+    foreign_doc_id = str(ULID())  # same article, different id on the other machine
+    new_q_id = str(ULID())
+    payload = {
+        "version": "1",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "documents": [
+            {
+                "id": foreign_doc_id,
+                "title": "Test Doc",
+                "source": "blog",
+                "content": "Content.",
+                "tags": ["caching"],
+                "source_path": "test/doc.md",  # matches the seeded document
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+        "questions": [
+            {
+                "id": new_q_id,
+                "question": "What does a write-through cache do?",
+                "options": ["A", "B", "C", "D"],
+                "correct_index": 0,
+                "explanation": "It writes to cache and store synchronously on every write.",
+                "difficulty": "easy",
+                "source_document_id": foreign_doc_id,
+                "source_chunk_id": str(ULID()),
+                "status": "generated",
+                "fingerprint": "fp_remap_source_path_test",
+                "model": "m",
+                "prompt_version": "v1",
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+        ],
+    }
+    result = client.post("/api/v1/questions/import", json=payload).json()
+    assert result["errors"] == []
+    assert result["imported"] == 1
+
+    # The question landed on the existing document, not the foreign id.
+    detail = client.get(f"/api/v1/questions/{new_q_id}").json()
+    assert detail["source_document_id"] == doc_id
 
 
 def test_import_creates_synthetic_chunks(app_client):
@@ -605,6 +814,20 @@ def quiz_session_client(tmp_path: Path, monkeypatch):
         yield client, q_id, doc_id
 
 
+def test_list_questions_hit_rate_reflects_recorded_answers(quiz_session_client):
+    client, q_id, _ = quiz_session_client
+    session = client.post("/api/v1/quiz/sessions", json={"n": 1}).json()
+    client.post(
+        f"/api/v1/quiz/sessions/{session['session_id']}/answers",
+        json={"question_id": q_id, "selected_index": 2},
+    )
+
+    item = next(q for q in client.get("/api/v1/questions").json()["items"] if q["id"] == q_id)
+    assert item["times_answered"] == 1
+    assert item["times_correct"] == 1
+    assert item["hit_rate"] == 1.0
+
+
 def test_create_quiz_session(quiz_session_client):
     client, q_id, _ = quiz_session_client
     resp = client.post("/api/v1/quiz/sessions", json={"n": 1})
@@ -691,6 +914,76 @@ def test_finish_nonexistent_session(quiz_session_client):
     client, _, _ = quiz_session_client
     resp = client.post("/api/v1/quiz/sessions/nonexistent/finish")
     assert resp.status_code == 404
+
+
+def test_finish_session_skipped_never_negative(quiz_session_client):
+    """Answering the same question twice must not produce a negative n_skipped."""
+    client, q_id, _ = quiz_session_client
+    session_id = client.post("/api/v1/quiz/sessions", json={"n": 1}).json()["session_id"]
+    # Answer the single question twice.
+    for _ in range(2):
+        client.post(
+            f"/api/v1/quiz/sessions/{session_id}/answers",
+            json={"question_id": q_id, "selected_index": 2},
+        )
+    data = client.post(f"/api/v1/quiz/sessions/{session_id}/finish").json()
+    assert data["n_answered"] == 2
+    assert data["n_skipped"] == 0  # clamped, not -1
+
+
+def _insert_question(conn, doc_id: str, text: str, fp: str) -> str:
+    """Insert a bare question row and return its id."""
+    qid = str(ULID())
+    chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
+    conn.execute(
+        "INSERT INTO questions (id, question, options, correct_index, explanation, difficulty, "
+        "source_document_id, source_chunk_id, status, fingerprint, model, prompt_version, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (qid, text, json.dumps(["A", "B", "C", "D"]), 0, "A neutral explanation of the answer.",
+         "easy", doc_id, chunk_id, "generated", fp, "m", "v1",
+         datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+    return qid
+
+
+def test_answer_for_question_outside_session_is_rejected(quiz_session_client):
+    """Only questions dealt into the session may be answered against it."""
+    client, q_id, doc_id = quiz_session_client
+    session_id = client.post("/api/v1/quiz/sessions", json={"n": 5}).json()["session_id"]
+
+    # Inserted after the session started, so it is not part of the session.
+    conn = deps_module._quiz_session_service._questions._conn
+    outsider = _insert_question(conn, doc_id, "Outsider question?", "fp_outsider_quiz")
+
+    resp = client.post(
+        f"/api/v1/quiz/sessions/{session_id}/answers",
+        json={"question_id": outsider, "selected_index": 0},
+    )
+    assert resp.status_code == 404
+    n = conn.execute(
+        "SELECT COUNT(*) AS c FROM quiz_answers WHERE session_id = ?", (session_id,)
+    ).fetchone()["c"]
+    assert n == 0  # nothing recorded
+
+
+def test_legacy_session_without_question_ids_still_accepts_answers(quiz_session_client):
+    """Sessions created before the question_ids column existed must keep working."""
+    client, q_id, _ = quiz_session_client
+    conn = deps_module._quiz_session_service._questions._conn
+    legacy_id = str(ULID())
+    conn.execute(
+        "INSERT INTO quiz_sessions (id, question_count, started_at) VALUES (?, ?, ?)",
+        (legacy_id, 1, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+
+    resp = client.post(
+        f"/api/v1/quiz/sessions/{legacy_id}/answers",
+        json={"question_id": q_id, "selected_index": 2},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["correct"] is True
 
 
 # ── Weak-topic replay tests ───────────────────────────────────────────────────
@@ -820,12 +1113,147 @@ def test_near_duplicates_excludes_rejected(app_client):
         assert p["id_b"] != q2_id
 
 
+def test_near_duplicates_matches_naive_allpairs(app_client):
+    """The inverted-index scan must return exactly what a naive O(n^2) scan would."""
+    client, seed_q, doc_id = app_client
+    conn = deps_module._service.questions._conn
+    chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
+
+    texts = [
+        "consistent hashing distributes load across nodes",
+        "consistent hashing spreads load across many nodes",
+        "consistent hashing minimizes remapping on node changes",
+        "database sharding partitions rows across shards",
+        "database sharding splits rows across many shards",
+        "caching reduces latency for repeated reads",
+    ]
+    for i, t in enumerate(texts):
+        conn.execute(
+            "INSERT INTO questions (id, question, options, correct_index, explanation, difficulty, "
+            "source_document_id, source_chunk_id, status, fingerprint, model, prompt_version, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (str(ULID()), t, json.dumps(["A", "B", "C", "D"]), 0, "explanation.", "easy",
+             doc_id, chunk_id, "generated", f"fp_nd_{i}", "m", "v1",
+             datetime.now(timezone.utc).isoformat()),
+        )
+    conn.commit()
+
+    from quizzer.quiz.service import _jaccard, _tokenize
+
+    threshold = 0.3
+    rows = deps_module._service.questions.get_texts_for_similarity(None)
+    toks = [(r["id"], _tokenize(r["question"])) for r in rows]
+    naive = set()
+    for i in range(len(toks)):
+        for j in range(i + 1, len(toks)):
+            sim = _jaccard(toks[i][1], toks[j][1])
+            if sim >= threshold:
+                naive.add((frozenset({toks[i][0], toks[j][0]}), round(sim, 3)))
+
+    got = deps_module._service.find_near_duplicates(threshold, None)
+    got_set = {(frozenset({p["id_a"], p["id_b"]}), p["similarity"]) for p in got}
+    assert got_set == naive
+    assert len(got) == len(got_set)  # no duplicate pairs
+
+
 def test_near_duplicates_threshold_filters(app_client):
     """Threshold=1.0 should return zero pairs (identical text only, different fingerprints allowed)."""
     client, _, _ = app_client
     resp = client.get("/api/v1/questions/near-duplicates?threshold=1.0")
     assert resp.status_code == 200
     assert resp.json() == []
+
+
+# ── Re-ingest endpoint tests ──────────────────────────────────────────────────
+
+def test_reingest_resolves_content_relative_path(app_client, tmp_path, monkeypatch):
+    """Re-ingest must resolve the content-relative source_path and enqueue the job."""
+    client, _, doc_id = app_client
+    from quizzer import config
+    from quizzer.quiz import router as router_mod
+
+    # The seeded document's source_path is "test/doc.md" (relative to content_dir).
+    monkeypatch.setattr(config.settings, "content_dir", tmp_path)
+    article = tmp_path / "test" / "doc.md"
+    article.parent.mkdir(parents=True)
+    article.write_text("---\ntitle: T\nsource: s\n---\nBody.", encoding="utf-8")
+
+    captured: dict = {}
+    monkeypatch.setattr(router_mod, "_run_reingest", lambda p: captured.setdefault("path", p))
+
+    resp = client.post(f"/api/v1/documents/{doc_id}/reingest")
+    assert resp.status_code == 202
+    assert resp.json()["status"] == "started"
+    # The background task must receive the resolved, existing path.
+    assert captured["path"] == article
+
+
+def test_reingest_missing_file_returns_422(app_client, tmp_path, monkeypatch):
+    client, _, doc_id = app_client
+    from quizzer import config
+    from quizzer.quiz import router as router_mod
+
+    # content_dir points at an empty temp dir → the seeded "test/doc.md" resolves nowhere.
+    monkeypatch.setattr(config.settings, "content_dir", tmp_path)
+    monkeypatch.setattr(router_mod, "_run_reingest", lambda p: None)
+
+    resp = client.post(f"/api/v1/documents/{doc_id}/reingest")
+    assert resp.status_code == 422
+
+
+def test_reingest_unknown_document_returns_404(app_client):
+    client, _, _ = app_client
+    resp = client.post("/api/v1/documents/nonexistent/reingest")
+    assert resp.status_code == 404
+
+
+def _reingest_article(tmp_path, monkeypatch):
+    """Point content_dir at tmp_path and create the seeded document's source file."""
+    from quizzer import config
+    monkeypatch.setattr(config.settings, "content_dir", tmp_path)
+    article = tmp_path / "test" / "doc.md"
+    article.parent.mkdir(parents=True)
+    article.write_text("---\ntitle: T\nsource: s\n---\nBody.", encoding="utf-8")
+    return article
+
+
+def test_reingest_conflict_while_already_running(app_client, tmp_path, monkeypatch):
+    """A second re-ingest for the same document must 409 while one is in flight."""
+    client, _, doc_id = app_client
+    from quizzer.quiz import router as router_mod
+    _reingest_article(tmp_path, monkeypatch)
+    monkeypatch.setattr(router_mod, "_run_reingest", lambda p: None)
+
+    assert router_mod._try_claim_reingest(doc_id)  # simulate an in-flight run
+    try:
+        resp = client.post(f"/api/v1/documents/{doc_id}/reingest")
+        assert resp.status_code == 409
+    finally:
+        router_mod._release_reingest(doc_id)
+
+    # Once released, re-ingest is accepted again (and releases itself).
+    assert client.post(f"/api/v1/documents/{doc_id}/reingest").status_code == 202
+    assert client.post(f"/api/v1/documents/{doc_id}/reingest").status_code == 202
+
+
+def test_reingest_failure_is_logged(app_client, tmp_path, monkeypatch, caplog):
+    """A failing ingest subprocess must leave a trace in the server log."""
+    import subprocess as subprocess_mod
+
+    client, _, doc_id = app_client
+    from quizzer.quiz import router as router_mod
+    _reingest_article(tmp_path, monkeypatch)
+
+    def fake_run(*args, **kwargs):
+        return subprocess_mod.CompletedProcess(
+            args, returncode=1, stdout="", stderr="boom: ingest exploded"
+        )
+
+    monkeypatch.setattr(router_mod.subprocess, "run", fake_run)
+    with caplog.at_level("ERROR"):
+        resp = client.post(f"/api/v1/documents/{doc_id}/reingest")
+    assert resp.status_code == 202
+    assert "boom: ingest exploded" in caplog.text
 
 
 def _jaccard_and_tokenize():

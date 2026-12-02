@@ -1,8 +1,8 @@
 # System Design MCQ Generator
 
 Converts locally stored system design articles into structured multiple-choice questions
-via a local Ollama LLM. The pipeline is deterministic and batch-oriented. Questions are
-served through a FastAPI REST API.
+via an LLM (Gemini 2.5 Flash by default, or a local Ollama model). The pipeline is
+deterministic and batch-oriented. Questions are served through a FastAPI REST API.
 
 **Stack:** Python · uv · Gemini 2.5 Flash (Google AI Studio) · Ollama (fallback) · SQLite · FastAPI
 
@@ -212,7 +212,11 @@ This starts both the REST API and the web UI:
 | `http://localhost:8000/api/v1/` | REST API |
 | `http://localhost:8000/docs` | Interactive API docs (Swagger) |
 
-The web UI lets you choose a question count (1–50), filter by difficulty, and work through a quiz with immediate answer feedback and explanations. An **Exit Quiz** button is always visible during a session — clicking it ends the quiz early and shows your score for the questions answered so far. No build step — it's a single static HTML file served by FastAPI.
+The web UI lets you choose a question count (1–50), tick the documents to draw from, filter by difficulty, and work through a quiz with immediate answer feedback and explanations. An **Exit Quiz** button is always visible during a session — clicking it ends the quiz early and shows your score for the questions answered so far; leaving the page mid-question asks for confirmation first.
+
+The pages are keyboard-operable and screen-reader friendly: `1`–`4` move real focus between options, results are announced through a live region, answered options carry a tick or cross as well as a colour, and every control has a visible focus ring. The palette meets WCAG AA and `prefers-reduced-motion` is honoured.
+
+No build step — plain HTML, CSS and JS served by FastAPI, with the design tokens in `static/css/app.css` and the shared `api.js` / `toast.js` helpers in `static/js/`.
 
 The review UI at `http://localhost:8000/review/` lets you browse, approve, edit, and reject questions. Each card has a checkbox; a **Select all on page** control and a **Reject selected (N)** button let you bulk-reject batches of bad questions in one click.
 
@@ -228,24 +232,43 @@ Base path: `/api/v1`
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/questions` | List questions. Filters: `difficulty`, `status`, `document_id`, `limit`, `offset` |
-| `GET` | `/questions/{id}` | Get question detail (no answer) |
+| `GET` | `/questions` | List questions with their answer, provenance and hit rate — everything the review card needs, so it costs one request per page. Filters: `difficulty`, `status`, `document_id`, `q` (text search), `model`, `prompt_version`, `limit`, `offset` |
+| `GET` | `/questions/{id}` | Get question detail (no answer) — includes `times_answered`, `times_correct`, `hit_rate` |
 | `GET` | `/questions/{id}/answer` | Get question with correct answer + explanation |
 | `POST` | `/questions/{id}/answer` | Submit answer `{"selected_index": 0}` → `{correct, correct_index, explanation}` |
 | `PATCH` | `/questions/{id}/status` | Update status `{"status": "approved"\|"edited"\|"rejected"}` |
-| `PUT` | `/questions/{id}` | Edit question content `{question, options, correct_index, explanation, difficulty}` |
+| `PUT` | `/questions/{id}` | Edit question content `{question, options, correct_index, explanation, difficulty}` — refreshes the dedup fingerprint; 409 if the new text duplicates another question |
 | `POST` | `/questions/bulk-status` | Bulk status update `{"ids": ["…"], "status": "rejected"}` → `{"updated": N}` |
 | `DELETE` | `/questions/{id}` | Permanently delete a question (removes associated SRS and quiz answer history) → 204 |
-| `GET` | `/quiz` | Random sample. Params: `n` (default 5), `difficulty`, `document_id`, `tag` |
+| `GET` | `/questions/models` | Distinct model names across stored questions (review-UI filter) |
+| `GET` | `/questions/prompt-versions` | Distinct prompt versions across stored questions (review-UI filter) |
+| `GET` | `/questions/near-duplicates` | Jaccard-similar question pairs. Params: `threshold` (0–1, default 0.5), `document_id` (repeatable) |
+| `GET` | `/quiz` | Random sample. Params: `n` (default 5), `difficulty`, `document_id` (repeatable), `tag` → `{questions, requested, returned}` |
 | `GET` | `/tags` | Sorted list of unique tags across all documents |
-| `GET` | `/documents` | List documents with question counts |
+| `GET` | `/documents` | List documents with question, chunk, and word counts |
+| `POST` | `/documents/{id}/reingest` | Re-run ingestion for a document's source file in the background → 202 `{document_id, title, status}`; 409 if one is already running for that document |
 | `GET` | `/health` | DB + Ollama connectivity check |
+
+### Quiz session endpoints
+
+The web UI drives random and weak-topic quizzes through sessions so answers are
+recorded for hit-rate and weak-topic tracking.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `POST` | `/quiz/sessions` | Start a session. Body: `{"n": 5, "difficulty": null, "tag": null, "document_ids": [], "weak": false}` → `{session_id, questions, started_at}` |
+| `POST` | `/quiz/sessions/{id}/answers` | Record an answer. Body: `{"question_id": "…", "selected_index": 0}` → `{correct, correct_index, explanation}`. 404 for questions not dealt into the session |
+| `POST` | `/quiz/sessions/{id}/finish` | Close a session → `{n_answered, n_correct, n_wrong, n_skipped, …}` |
+| `GET` | `/quiz/sessions/{id}` | Session details + full answer log |
+| `GET` | `/quiz/weak-count` | Size of the weak-topic pool (bottom-quartile hit rate). Params: `difficulty`, `document_id` (repeatable) |
+
+> Set `"weak": true` on `POST /quiz/sessions` to draw only from the bottom-quartile-by-hit-rate pool instead of a random sample.
 
 ### Export & import endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/questions/export` | Download questions as JSON or CSV. Params: `format` (`json`\|`csv`, default `json`), `status`, `document_id` (repeatable) |
+| `GET` | `/questions/export` | Download questions as JSON or CSV. Params: `format` (`json`\|`csv`, default `json`), `status`, `document_id` (repeatable). Rejected questions are excluded unless `status=rejected` is passed explicitly |
 | `POST` | `/questions/import` | Import from a JSON export payload → `{imported, skipped, errors}` |
 
 ### Spaced repetition (SRS) endpoints
@@ -256,8 +279,9 @@ further out; wrong answers reset the interval to 1 day.
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/srs/due` | Count of due and new questions. Params: `document_id` |
-| `POST` | `/srs/sessions` | Start a session — returns due/new questions ordered by urgency. Body: `{"n": 10, "document_id": null}` |
+| `GET` | `/srs/due` | Count of due and new questions. Params: `document_id` (repeatable) |
+| `GET` | `/srs/due/by-document` | Due and new counts for every document in one call → `[{document_id, due_count, new_count, total_actionable}]` |
+| `POST` | `/srs/sessions` | Start a session — returns due/new questions ordered by urgency. Body: `{"n": 10, "document_ids": []}` |
 | `POST` | `/srs/sessions/{id}/reviews` | Submit an answer — applies SM-2, returns next due date + new interval. Body: `{"question_id": "…", "selected_index": 2}` |
 | `POST` | `/srs/sessions/{id}/finish` | Close a session — returns correct/wrong counts |
 | `GET` | `/srs/sessions/{id}` | Session details + full review log |
@@ -392,11 +416,19 @@ QUIZZER_GEMINI_API_KEY=your_key_here
 ## Running Tests
 
 ```bash
-uv run pytest tests/ -v
+uv run pytest tests/ -v     # backend
+npm test                    # frontend (jsdom, needs `npm ci` once)
 ```
 
-104 tests covering: ingestion (loader, chunker), validation (normalizer, schema, dedup),
-generation (prompt, parser, generator), the full API surface (including export/import, quiz sessions, bulk status, delete), the SM-2 algorithm, and SRS API.
+220 Python tests covering: ingestion (loader, cleaner, chunker, path resolution), validation (normalizer, schema, dedup),
+generation (prompt, parser robustness, generator), the ByteByteGo preprocessor (frontmatter escaping), schema migrations, the full API surface (including export/import validation, quiz sessions, session membership, bulk status, delete, re-ingest), the SM-2 algorithm, the SRS repository, SRS API, static-asset wiring, and the WCAG AA palette.
+
+82 frontend tests boot each page in jsdom against a stubbed API and drive it
+through the DOM — quiz flow, SRS mode, review actions, and the accessibility
+contract. `tests/js/harness.mjs` inlines each page's scripts from disk, so the
+tests run without a server.
+
+CI runs `ruff check` + pytest, and the frontend suite as a separate job (`.github/workflows/ci.yml`).
 
 ---
 
@@ -404,6 +436,7 @@ generation (prompt, parser, generator), the full API surface (including export/i
 
 ```
 system_design_quizzer/
+├── .github/workflows/ci.yml    # CI: ruff + pytest on every push/PR
 ├── content/                    # Manually curated .md articles
 │   └── <source>/<slug>.md
 ├── data/                       # SQLite DB (gitignored)
@@ -415,9 +448,9 @@ system_design_quizzer/
 │   ├── config.py               # Pydantic settings
 │   ├── database.py             # Schema DDL + connection factory
 │   ├── ingestion/              # loader · cleaner · chunker · models
-│   ├── generation/             # ollama_client · prompt_builder · generator · models
+│   ├── generation/             # base · factory · gemini_client · ollama_client · prompt_builder · generator · models
 │   ├── validation/             # normalizer · schema_validator · duplicate_detector
-│   ├── storage/                # document_repo · question_repo
+│   ├── storage/                # document_repo · question_repo · session_repo
 │   ├── srs/                    # Spaced repetition (SM-2)
 │   │   ├── algorithm.py        # Pure SM-2 functions (apply_review, initial_state)
 │   │   ├── repository.py       # CRUD for srs_cards · srs_sessions · srs_reviews
@@ -426,20 +459,37 @@ system_design_quizzer/
 │   │   └── router.py           # Routes under /api/v1/srs/
 │   └── quiz/
 │       ├── app.py              # FastAPI app factory + static file mount
+│       ├── deps.py             # Service singletons wired at startup
 │       ├── router.py           # API routes (/api/v1/...)
 │       ├── service.py          # Business logic
+│       ├── session_service.py  # Quiz-session + weak-topic logic
 │       ├── schemas.py          # Pydantic request/response models
-│       └── static/
-│           └── index.html      # Single-file web UI (no build step)
+│       └── static/             # Plain HTML/CSS/JS — no build step
+│           ├── index.html      # Quiz UI
+│           ├── favicon.svg
+│           ├── css/            # app.css (shared tokens) + one file per page
+│           ├── js/             # api.js · toast.js + one file per page
+│           ├── review/         # Question review/approve UI
+│           └── sources/        # Ingested-article browser
 └── tests/
-    ├── conftest.py
-    ├── test_loader.py
+    ├── conftest.py             # shared fixtures + default-DB isolation
+    ├── test_loader.py          # loader + source-path resolution
+    ├── test_cleaner.py         # HTML-tag stripping vs. < > prose
     ├── test_chunker.py
     ├── test_validator.py
-    ├── test_generator.py
+    ├── test_generator.py       # generation + parser robustness
+    ├── test_gemini_client.py   # throttling + retry behavior
+    ├── test_html_to_md.py      # ByteByteGo frontmatter escaping
+    ├── test_database.py        # migration runner + fresh-DB stamping
+    ├── test_document_repo.py   # orphan-chunk cleanup
+    ├── test_concurrency.py     # per-thread connection safety
     ├── test_api.py
     ├── test_srs_algorithm.py   # SM-2 unit tests
-    └── test_srs_api.py         # SRS API integration tests
+    ├── test_srs_repository.py  # SRS query construction
+    ├── test_srs_api.py         # SRS API integration tests
+    ├── test_static_assets.py   # asset wiring + markup conventions
+    ├── test_css_contrast.py    # WCAG AA palette + focus/motion rules
+    └── js/                     # jsdom tests for the three pages (npm test)
 ```
 
 ---

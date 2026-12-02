@@ -3,12 +3,18 @@ import random as _random
 import sqlite3
 from typing import Literal
 
-from quizzer.database import get_connection
+from quizzer.database import get_shared_connection
 
 
 class QuestionRepository:
     def __init__(self, conn: sqlite3.Connection | None = None) -> None:
-        self._conn = conn or get_connection()
+        # An explicit connection (tests) is used as-is; otherwise resolve a
+        # per-thread connection lazily so the shared app services are thread-safe.
+        self._explicit_conn = conn
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        return self._explicit_conn if self._explicit_conn is not None else get_shared_connection()
 
     def insert(
         self,
@@ -86,7 +92,7 @@ class QuestionRepository:
         where = ("WHERE " + " AND ".join(filters)) if filters else ""
         params.extend([limit, offset])
         rows = self._conn.execute(
-            f"SELECT * FROM questions {where} ORDER BY created_at LIMIT ? OFFSET ?",
+            f"SELECT * FROM questions {where} ORDER BY created_at, id LIMIT ? OFFSET ?",
             params,
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
@@ -100,11 +106,13 @@ class QuestionRepository:
         correct_index: int,
         explanation: str,
         difficulty: str,
+        fingerprint: str,
     ) -> bool:
         cur = self._conn.execute(
             """UPDATE questions SET question=?, options=?, correct_index=?,
-               explanation=?, difficulty=? WHERE id=?""",
-            (question, json.dumps(options), correct_index, explanation, difficulty, question_id),
+               explanation=?, difficulty=?, fingerprint=? WHERE id=?""",
+            (question, json.dumps(options), correct_index, explanation, difficulty,
+             fingerprint, question_id),
         )
         self._conn.commit()
         return cur.rowcount > 0
@@ -141,6 +149,10 @@ class QuestionRepository:
         ).fetchall()
         return {r["difficulty"]: r["cnt"] for r in rows}
 
+    def ping(self) -> None:
+        """Cheap connectivity check for /health — raises if the DB is unusable."""
+        self._conn.execute("SELECT 1")
+
     def get_all_fingerprints(self) -> set[str]:
         rows = self._conn.execute("SELECT fingerprint FROM questions").fetchall()
         return {r["fingerprint"] for r in rows}
@@ -148,9 +160,18 @@ class QuestionRepository:
     @staticmethod
     def _search_filter(q: str | None) -> tuple[str, list]:
         if q and q.strip():
-            term = f"%{q.strip()}%"
+            # Escape LIKE wildcards so a literal % or _ in the query is matched
+            # literally rather than acting as a pattern.
+            escaped = (
+                q.strip()
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+            )
+            term = f"%{escaped}%"
             return (
-                "(LOWER(question) LIKE LOWER(?) OR LOWER(explanation) LIKE LOWER(?))",
+                "(LOWER(question) LIKE LOWER(?) ESCAPE '\\' "
+                "OR LOWER(explanation) LIKE LOWER(?) ESCAPE '\\')",
                 [term, term],
             )
         return ("", [])
@@ -214,18 +235,22 @@ class QuestionRepository:
         status: str | None = None,
         document_ids: list[str] | None = None,
     ) -> list[dict]:
-        filters: list[str] = ["status != 'rejected'"]
+        # Rejected questions are excluded by default, but an explicit status
+        # filter (including 'rejected') takes precedence.
+        filters: list[str] = []
         params: list = []
         if status:
             filters.append("status = ?")
             params.append(status)
+        else:
+            filters.append("status != 'rejected'")
         doc_clause, doc_params = self._document_ids_filter(document_ids)
         if doc_clause:
             filters.append(doc_clause)
             params.extend(doc_params)
         where = "WHERE " + " AND ".join(filters)
         rows = self._conn.execute(
-            f"SELECT * FROM questions {where} ORDER BY created_at", params
+            f"SELECT * FROM questions {where} ORDER BY created_at, id", params
         ).fetchall()
         return [self._row_to_dict(r) for r in rows]
 
@@ -333,6 +358,36 @@ class QuestionRepository:
             "times_answered": times_answered,
             "times_correct":  times_correct,
             "hit_rate":       hit_rate,
+        }
+
+    def get_hit_rates(self, question_ids: list[str]) -> dict[str, dict]:
+        """Answer counts for several questions in one query (review list)."""
+        if not question_ids:
+            return {}
+        placeholders = ",".join(["?"] * len(question_ids))
+        rows = self._conn.execute(
+            f"""
+            SELECT question_id,
+                   COUNT(*)                  AS times_answered,
+                   COALESCE(SUM(correct), 0) AS times_correct
+            FROM (
+                SELECT question_id, is_correct AS correct FROM quiz_answers
+                WHERE question_id IN ({placeholders})
+                UNION ALL
+                SELECT question_id, was_correct AS correct FROM srs_reviews
+                WHERE question_id IN ({placeholders})
+            )
+            GROUP BY question_id
+            """,
+            [*question_ids, *question_ids],
+        ).fetchall()
+        return {
+            r["question_id"]: {
+                "times_answered": r["times_answered"],
+                "times_correct": r["times_correct"],
+                "hit_rate": r["times_correct"] / r["times_answered"],
+            }
+            for r in rows
         }
 
     def count_questions(

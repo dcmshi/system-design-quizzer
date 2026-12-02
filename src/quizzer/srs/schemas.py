@@ -5,7 +5,7 @@ from quizzer.quiz.schemas import QuestionSummary
 
 class StartSessionRequest(BaseModel):
     n: int = Field(10, ge=1, le=50)
-    document_id: str | None = None
+    document_ids: list[str] = Field(default_factory=list)
 
 
 class SrsSessionResponse(BaseModel):
@@ -42,6 +42,10 @@ class SrsDueResponse(BaseModel):
     total_actionable: int  # due + new
 
 
+class SrsDocumentDue(SrsDueResponse):
+    document_id: str
+
+
 class SrsReviewRecord(BaseModel):
     id: str
     session_id: str
@@ -56,6 +60,7 @@ class SrsReviewRecord(BaseModel):
 class SrsSessionDetail(BaseModel):
     id: str
     question_count: int
+    question_ids: list[str] | None = None  # None for pre-migration sessions
     started_at: str
     finished_at: str | None
     reviews: list[SrsReviewRecord]

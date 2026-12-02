@@ -1,13 +1,19 @@
 import csv
 import io
 import json as _json
+import logging
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 
+from quizzer.ingestion.loader import resolve_source_path
+from quizzer.quiz import deps
+from quizzer.quiz.service import DuplicateQuestionError, QuizService
+from quizzer.quiz.session_service import QuizSessionService
 from quizzer.quiz.schemas import (
     AnswerRequest,
     AnswerResponse,
@@ -22,6 +28,7 @@ from quizzer.quiz.schemas import (
     QuestionAnswer,
     QuestionDetail,
     QuestionEditRequest,
+    QuestionListItem,
     QuestionSummary,
     QuizAnswerRequest,
     QuizAnswerResponse,
@@ -37,15 +44,50 @@ from quizzer.quiz.schemas import (
 
 _INGEST_SCRIPT = Path(__file__).parents[3] / "scripts" / "ingest.py"
 
+logger = logging.getLogger(__name__)
+
+# One re-ingest per document at a time.
+_reingest_lock = threading.Lock()
+_reingest_active: set[str] = set()
+
+
+def _try_claim_reingest(document_id: str) -> bool:
+    with _reingest_lock:
+        if document_id in _reingest_active:
+            return False
+        _reingest_active.add(document_id)
+        return True
+
+
+def _release_reingest(document_id: str) -> None:
+    with _reingest_lock:
+        _reingest_active.discard(document_id)
+
 
 def _run_reingest(source_path: Path) -> None:
-    subprocess.run(
+    proc = subprocess.run(
         [sys.executable, str(_INGEST_SCRIPT), "--source", str(source_path), "--force"],
         check=False,
+        capture_output=True,
+        text=True,
     )
-from quizzer.quiz import deps
-from quizzer.quiz.service import QuizService
-from quizzer.quiz.session_service import QuizSessionService
+    if proc.returncode != 0:
+        logger.error(
+            "Re-ingest failed for %s (exit %d): %s",
+            source_path,
+            proc.returncode,
+            (proc.stderr or proc.stdout or "")[-2000:],
+        )
+    else:
+        logger.info("Re-ingest finished for %s", source_path)
+
+
+def _reingest_task(source_path: Path, document_id: str) -> None:
+    try:
+        _run_reingest(source_path)
+    finally:
+        _release_reingest(document_id)
+
 
 router = APIRouter(prefix="/api/v1")
 
@@ -155,13 +197,20 @@ def list_questions(
         offset=offset,
     )
     summaries = [
-        QuestionSummary(
+        QuestionListItem(
             id=q["id"],
             question=q["question"],
             options=q["options"],
             difficulty=q["difficulty"],
             source_document_id=q["source_document_id"],
             status=q["status"],
+            correct_index=q["correct_index"],
+            explanation=q["explanation"],
+            model=q["model"],
+            prompt_version=q["prompt_version"],
+            times_answered=q["times_answered"],
+            times_correct=q["times_correct"],
+            hit_rate=q["hit_rate"],
         )
         for q in items
     ]
@@ -316,14 +365,17 @@ def edit_question(
     body: QuestionEditRequest,
     svc: QuizService = Depends(_get_service),
 ):
-    updated = svc.edit_question(
-        question_id,
-        question=body.question,
-        options=body.options,
-        correct_index=body.correct_index,
-        explanation=body.explanation,
-        difficulty=body.difficulty,
-    )
+    try:
+        updated = svc.edit_question(
+            question_id,
+            question=body.question,
+            options=body.options,
+            correct_index=body.correct_index,
+            explanation=body.explanation,
+            difficulty=body.difficulty,
+        )
+    except DuplicateQuestionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     if not updated:
         raise HTTPException(status_code=404, detail="Question not found")
     q = svc.get_question(question_id)
@@ -395,13 +447,18 @@ def reingest_document(
     doc = svc.get_document_by_id(document_id)
     if doc is None:
         raise HTTPException(status_code=404, detail="Document not found")
-    source_path = Path(doc["source_path"])
+    source_path = resolve_source_path(doc["source_path"])
     if not source_path.exists():
         raise HTTPException(
             status_code=422,
             detail=f"Source file not found on disk: {doc['source_path']}",
         )
-    background_tasks.add_task(_run_reingest, source_path)
+    if not _try_claim_reingest(document_id):
+        raise HTTPException(
+            status_code=409,
+            detail="A re-ingest for this document is already running",
+        )
+    background_tasks.add_task(_reingest_task, source_path, document_id)
     return ReIngestResponse(document_id=document_id, title=doc["title"], status="started")
 
 

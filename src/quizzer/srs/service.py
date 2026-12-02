@@ -1,9 +1,8 @@
-import sqlite3
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 
 from ulid import ULID
 
-from quizzer.srs.algorithm import CardState, apply_review, initial_state
+from quizzer.srs.algorithm import CardState, apply_review, initial_state, utc_today
 from quizzer.srs.repository import SrsRepository
 from quizzer.storage.question_repo import QuestionRepository
 
@@ -18,15 +17,16 @@ class SrsService:
         self._questions = question_repo
 
     def create_session(
-        self, n: int, document_id: str | None = None
+        self, n: int, document_ids: list[str] | None = None
     ) -> dict:
-        questions = self._srs.get_due_questions(n, document_id=document_id)
+        questions = self._srs.get_due_questions(n, document_ids=document_ids)
         session_id = str(ULID())
         started_at = datetime.now(timezone.utc).isoformat()
         self._srs.create_session(
             id=session_id,
             question_count=len(questions),
             started_at=started_at,
+            question_ids=[q["id"] for q in questions],
         )
         return {
             "session_id": session_id,
@@ -44,6 +44,12 @@ class SrsService:
         if session is None:
             return None
 
+        # Reject reviews for questions that weren't dealt into the session
+        # (legacy sessions have no question_ids — accept any, as before).
+        member_ids = session.get("question_ids")
+        if member_ids is not None and question_id not in member_ids:
+            return None
+
         q = self._questions.get_by_id(question_id)
         if q is None:
             return None
@@ -54,7 +60,7 @@ class SrsService:
         # Load or initialise card state
         card = self._srs.get_card(question_id)
         now = datetime.now(timezone.utc)
-        today = date.today()
+        today = utc_today()
 
         if card is None:
             state, _ = initial_state(today)
@@ -117,10 +123,20 @@ class SrsService:
             "n_wrong": len(reviews) - n_correct,
         }
 
-    def get_due_info(self, document_id: str | None = None) -> dict:
-        counts = self._srs.due_count(document_id=document_id)
+    def get_due_info(self, document_ids: list[str] | None = None) -> dict:
+        counts = self._srs.due_count(document_ids=document_ids)
         total = counts["due_count"] + counts["new_count"]
         return {**counts, "total_actionable": total}
+
+    def get_due_info_by_document(self) -> list[dict]:
+        return [
+            {
+                "document_id": document_id,
+                **counts,
+                "total_actionable": counts["due_count"] + counts["new_count"],
+            }
+            for document_id, counts in self._srs.due_counts_by_document().items()
+        ]
 
     def get_session(self, session_id: str) -> dict | None:
         session = self._srs.get_session(session_id)

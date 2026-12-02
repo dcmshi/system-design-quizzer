@@ -21,10 +21,10 @@ from quizzer.generation.gemini_client import GeminiClient
 from quizzer.generation.generator import MCQGenerator
 from quizzer.generation.ollama_client import OllamaClient
 from quizzer.ingestion.chunker import chunk_document
-from quizzer.ingestion.loader import load_document
+from quizzer.ingestion.loader import load_document, resolve_source_path
 from quizzer.storage.document_repo import DocumentRepository
 from quizzer.storage.question_repo import QuestionRepository
-from quizzer.validation.duplicate_detector import fingerprint, is_duplicate
+from quizzer.validation.duplicate_detector import fingerprint
 from quizzer.validation.normalizer import normalize_mcq
 from quizzer.validation.schema_validator import validate_mcq
 
@@ -130,7 +130,7 @@ def collect_md_files_from_db(doc_repo: DocumentRepository, tag: str | None) -> l
         docs = [d for d in docs if tag in (d.tags or [])]
     paths: list[Path] = []
     for doc in docs:
-        p = Path(doc.source_path)
+        p = resolve_source_path(doc.source_path)
         if p.exists():
             paths.append(p)
     return paths
@@ -257,6 +257,12 @@ def main() -> None:
 
         if not args.dry_run:
             doc_repo.upsert(doc)
+            if existing:
+                # Drop the previous run's chunks that produced no surviving
+                # questions, so chunk/word counts don't inflate on re-ingest.
+                removed = doc_repo.delete_orphan_chunks(doc.id)
+                if removed:
+                    log.debug("Removed %d orphan chunk(s) from previous ingest", removed)
             for chunk in chunks:
                 doc_repo.upsert_chunk(chunk)
 
@@ -295,7 +301,7 @@ def main() -> None:
                     continue
 
                 fp = fingerprint(mcq.question)
-                if is_duplicate(mcq.question, existing_fingerprints):
+                if fp in existing_fingerprints:
                     log.debug("Duplicate question skipped")
                     stats["skipped_q"] += 1
                     continue

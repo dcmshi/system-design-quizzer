@@ -21,13 +21,27 @@ def _question_count(word_count: int) -> int:
 
 def _parse_questions(raw: str, chunk_id: str) -> list[RawMCQ]:
     """Attempt 3-layer parse: direct → regex extract → give up."""
+    # The LLM boundary is untrusted: Gemini returns None when a candidate is
+    # blocked or empty, and Ollama can return an empty body. Bail cleanly.
+    if not isinstance(raw, str) or not raw.strip():
+        logger.warning("Empty or non-text LLM response for chunk %s", chunk_id)
+        return []
 
-    def _from_data(data: dict) -> list[RawMCQ]:
-        items = data.get("questions", [data])  # fallback: treat root as single question
+    def _from_data(data) -> list[RawMCQ]:
+        if isinstance(data, dict):
+            items = data.get("questions", [data])  # fallback: treat root as single question
+        else:
+            items = data  # bare array, or an unexpected scalar (rejected below)
         if isinstance(items, dict):
             items = [items]
+        if not isinstance(items, list):
+            logger.warning("Unexpected MCQ payload shape: %s", type(items).__name__)
+            return []
         results: list[RawMCQ] = []
         for item in items:
+            if not isinstance(item, dict):
+                logger.warning("Skipping non-object MCQ entry: %r", item)
+                continue
             # Ensure chunk id is set
             if not item.get("source_chunk_id"):
                 item["source_chunk_id"] = chunk_id

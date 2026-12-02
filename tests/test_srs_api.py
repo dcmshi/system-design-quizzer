@@ -96,6 +96,74 @@ def test_due_counts_new_questions(srs_client):
     assert data["total_actionable"] == data["new_count"] + data["due_count"]
 
 
+def test_due_accepts_repeated_document_id(srs_client):
+    """SRS mode's picker is a multi-select, so /due must sum across documents."""
+    client, _ = srs_client
+    doc_id = client.get("/api/v1/documents").json()[0]["id"]
+
+    scoped = client.get(f"/api/v1/srs/due?document_id={doc_id}&document_id=NO_SUCH_DOC").json()
+    assert scoped == client.get(f"/api/v1/srs/due?document_id={doc_id}").json()
+
+    absent = client.get("/api/v1/srs/due?document_id=NO_SUCH_DOC").json()
+    assert absent == {"due_count": 0, "new_count": 0, "total_actionable": 0}
+
+
+def test_start_session_scopes_to_the_selected_documents(srs_client):
+    client, q_id = srs_client
+    doc_id = client.get("/api/v1/documents").json()[0]["id"]
+
+    both = client.post(
+        "/api/v1/srs/sessions", json={"n": 5, "document_ids": [doc_id, "NO_SUCH_DOC"]}
+    ).json()
+    assert [q["id"] for q in both["questions"]] == [q_id]
+
+    none_matching = client.post(
+        "/api/v1/srs/sessions", json={"n": 5, "document_ids": ["NO_SUCH_DOC"]}
+    ).json()
+    assert none_matching["questions"] == []
+
+
+def test_due_by_document_reports_every_document_in_one_call(srs_client):
+    """The stats screen used to call /due once per document."""
+    client, q_id = srs_client
+    rows = client.get("/api/v1/srs/due/by-document").json()
+
+    doc_id = client.get("/api/v1/documents").json()[0]["id"]
+    row = next(r for r in rows if r["document_id"] == doc_id)
+    assert row == {
+        "document_id": doc_id,
+        "due_count": 0,
+        "new_count": 1,
+        "total_actionable": 1,
+    }
+
+
+def test_due_by_document_drops_a_reviewed_card_from_the_new_pool(srs_client):
+    client, q_id = srs_client
+    session = client.post("/api/v1/srs/sessions", json={"n": 1}).json()
+    client.post(
+        f"/api/v1/srs/sessions/{session['session_id']}/reviews",
+        json={"question_id": q_id, "selected_index": 1},
+    )
+
+    row = client.get("/api/v1/srs/due/by-document").json()[0]
+    assert row["new_count"] == 0
+    assert row["due_count"] == 0  # scheduled for a future day
+    assert row["total_actionable"] == 0
+
+
+def test_due_by_document_matches_the_single_document_endpoint(srs_client):
+    client, _ = srs_client
+    doc_id = client.get("/api/v1/documents").json()[0]["id"]
+
+    single = client.get(f"/api/v1/srs/due?document_id={doc_id}").json()
+    bulk = next(
+        r for r in client.get("/api/v1/srs/due/by-document").json()
+        if r["document_id"] == doc_id
+    )
+    assert {k: bulk[k] for k in single} == single
+
+
 # ------------------------------------------------------------------
 # POST /api/v1/srs/sessions
 # ------------------------------------------------------------------
@@ -218,3 +286,65 @@ def test_get_nonexistent_session_returns_404(srs_client):
     client, _ = srs_client
     resp = client.get("/api/v1/srs/sessions/ghost")
     assert resp.status_code == 404
+
+
+# ------------------------------------------------------------------
+# Session membership
+# ------------------------------------------------------------------
+
+def test_review_for_question_outside_session_is_rejected(srs_client, monkeypatch):
+    """Only questions dealt into the SRS session may be reviewed against it."""
+    client, q_id = srs_client
+    import quizzer.quiz.deps as deps
+    conn = deps._srs_service._questions._conn
+
+    session_id = client.post("/api/v1/srs/sessions", json={"n": 10}).json()["session_id"]
+
+    # Inserted after the session started, so it is not part of the session.
+    doc_id = conn.execute("SELECT id FROM documents LIMIT 1").fetchone()["id"]
+    chunk_id = conn.execute("SELECT id FROM chunks LIMIT 1").fetchone()["id"]
+    outsider = str(ULID())
+    conn.execute(
+        "INSERT INTO questions "
+        "(id, question, options, correct_index, explanation, difficulty, "
+        "source_document_id, source_chunk_id, status, fingerprint, model, prompt_version, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (outsider, "Outsider?", json.dumps(["A", "B", "C", "D"]), 0, "Neutral explanation.",
+         "easy", doc_id, chunk_id, "generated", "fp_outsider_srs", "m", "v1",
+         datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+
+    resp = client.post(
+        f"/api/v1/srs/sessions/{session_id}/reviews",
+        json={"question_id": outsider, "selected_index": 0},
+    )
+    assert resp.status_code == 404
+    n_reviews = conn.execute(
+        "SELECT COUNT(*) AS c FROM srs_reviews WHERE session_id = ?", (session_id,)
+    ).fetchone()["c"]
+    assert n_reviews == 0
+    card = conn.execute(
+        "SELECT 1 FROM srs_cards WHERE question_id = ?", (outsider,)
+    ).fetchone()
+    assert card is None  # no SM-2 state created for the rejected review
+
+
+def test_legacy_srs_session_without_question_ids_still_accepts_reviews(srs_client):
+    """Sessions created before the question_ids column existed must keep working."""
+    client, q_id = srs_client
+    import quizzer.quiz.deps as deps
+    conn = deps._srs_service._questions._conn
+    legacy_id = str(ULID())
+    conn.execute(
+        "INSERT INTO srs_sessions (id, question_count, started_at) VALUES (?, ?, ?)",
+        (legacy_id, 1, datetime.now(timezone.utc).isoformat()),
+    )
+    conn.commit()
+
+    resp = client.post(
+        f"/api/v1/srs/sessions/{legacy_id}/reviews",
+        json={"question_id": q_id, "selected_index": 1},
+    )
+    assert resp.status_code == 200
+    assert resp.json()["correct"] is True

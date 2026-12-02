@@ -1,4 +1,5 @@
 import sqlite3
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -59,6 +60,7 @@ CREATE TABLE IF NOT EXISTS srs_cards (
 CREATE TABLE IF NOT EXISTS srs_sessions (
     id             TEXT    PRIMARY KEY,
     question_count INTEGER NOT NULL DEFAULT 0,
+    question_ids   TEXT,
     started_at     TEXT    NOT NULL,
     finished_at    TEXT
 );
@@ -81,6 +83,7 @@ CREATE INDEX IF NOT EXISTS idx_srs_reviews_question ON srs_reviews(question_id);
 CREATE TABLE IF NOT EXISTS quiz_sessions (
     id             TEXT PRIMARY KEY,
     question_count INTEGER NOT NULL DEFAULT 0,
+    question_ids   TEXT,
     difficulty     TEXT,
     tag            TEXT,
     document_ids   TEXT,
@@ -137,6 +140,12 @@ CREATE INDEX IF NOT EXISTS idx_questions_document   ON questions(source_document
 PRAGMA foreign_keys=ON;
 PRAGMA legacy_alter_table=OFF;
 """),
+    # v2: record which questions belong to a session (NULL for legacy rows)
+    # so answers/reviews for non-member questions can be rejected.
+    (2, """
+ALTER TABLE quiz_sessions ADD COLUMN question_ids TEXT;
+ALTER TABLE srs_sessions  ADD COLUMN question_ids TEXT;
+"""),
 ]
 
 
@@ -147,12 +156,29 @@ def get_connection(db_path: Path | None = None) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    # Wait (instead of erroring) when another connection holds the write lock.
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
-def migrate_db(db_path: Path | None = None) -> None:
-    """Apply any pending migrations recorded in _MIGRATIONS."""
-    conn = get_connection(db_path)
+# Per-thread connections. FastAPI runs sync endpoints in a threadpool, and a
+# single sqlite3.Connection must not be used concurrently from multiple threads.
+# Each worker thread gets — and reuses — its own connection; WAL mode lets those
+# connections read concurrently while writes are serialised with a busy timeout.
+_local = threading.local()
+
+
+def get_shared_connection() -> sqlite3.Connection:
+    """Return this thread's SQLite connection (to settings.db_path), creating
+    it on first use."""
+    conn = getattr(_local, "connection", None)
+    if conn is None:
+        conn = get_connection()
+        _local.connection = conn
+    return conn
+
+
+def _ensure_migrations_table(conn: sqlite3.Connection) -> None:
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -162,19 +188,52 @@ def migrate_db(db_path: Path | None = None) -> None:
         """
     )
     conn.commit()
-    row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
-    current = row["v"] if row and row["v"] is not None else 0
-    for version, sql in _MIGRATIONS:
-        if version > current:
-            conn.executescript(sql)
-            conn.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
-                (version, datetime.now(timezone.utc).isoformat()),
-            )
-            conn.commit()
+
+
+def _stamp_all_migrations(conn: sqlite3.Connection) -> None:
+    """Record every migration as applied without executing it.
+
+    Used for brand-new databases: _SCHEMA already creates the final shape, so
+    replaying migrations would be wasted work at best (and fail outright for
+    non-re-runnable statements like ALTER TABLE ADD COLUMN).
+    """
+    _ensure_migrations_table(conn)
+    now = datetime.now(timezone.utc).isoformat()
+    conn.executemany(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        [(version, now) for version, _ in _MIGRATIONS],
+    )
+    conn.commit()
+
+
+def migrate_db(db_path: Path | None = None) -> None:
+    """Apply any pending migrations recorded in _MIGRATIONS."""
+    conn = get_connection(db_path)
+    try:
+        _ensure_migrations_table(conn)
+        row = conn.execute("SELECT MAX(version) AS v FROM schema_migrations").fetchone()
+        current = row["v"] if row and row["v"] is not None else 0
+        for version, sql in _MIGRATIONS:
+            if version > current:
+                conn.executescript(sql)
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+                    (version, datetime.now(timezone.utc).isoformat()),
+                )
+                conn.commit()
+    finally:
+        conn.close()
 
 
 def init_db(db_path: Path | None = None) -> None:
-    with get_connection(db_path) as conn:
+    conn = get_connection(db_path)
+    try:
+        fresh = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='questions'"
+        ).fetchone() is None
         conn.executescript(_SCHEMA)
+        if fresh:
+            _stamp_all_migrations(conn)
+    finally:
+        conn.close()
     migrate_db(db_path)

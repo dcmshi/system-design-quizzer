@@ -1,0 +1,150 @@
+/* Shared across the quiz, review and sources pages.
+   Page-specific rules live in quiz.css / review.css / sources.css. */
+
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+
+:root {
+  /* The palette is dark-only; tell the UA so form controls, scrollbars
+     and the canvas fallback match instead of rendering light. */
+  color-scheme: dark;
+
+  --bg: #0f1117;
+  --surface: #1a1d27;
+  --surface2: #22263a;
+  --border: #2e3348;
+  --text: #e2e8f0;
+  --text-muted: #9aa4b8;
+  --accent: #6366f1;          /* fills, borders, progress */
+  --accent-hover: #4f51d9;
+  --accent-fill: #5457dd;     /* filled buttons carrying white text (5.5:1) */
+  --accent-text: #8f92f6;     /* accent-coloured text on dark surfaces (5.4:1) */
+  --green: #22c55e;
+  --red: #ef4444;
+  --yellow: #eab308;
+
+  /* Badge and status colour pairs, reused by difficulty, status and actions */
+  --badge-green-bg:    #14532d;
+  --badge-green-fg:    #86efac;
+  --badge-green-hover: #166534;
+  --badge-amber-bg:    #713f12;
+  --badge-amber-fg:    #fde68a;
+  --badge-amber-hover: #854d0e;
+  --badge-amber-line:  #92400e;
+  --badge-red-bg:      #7f1d1d;
+  --badge-red-fg:      #fca5a5;
+  --badge-red-hover:   #991b1b;
+  --badge-red-deep:    #3f1f1f;
+  --badge-blue-bg:     #1e3a5f;
+  --badge-blue-fg:     #93c5fd;
+  --badge-violet-bg:   #3b1f6e;
+  --badge-violet-fg:   #c4b5fd;
+
+  /* Translucent versions, for fills laid over a surface */
+  --tint-green: #14532d33;
+  --tint-amber: #713f1233;
+  --tint-amber-soft: #713f121f;
+  --tint-amber-line: #713f1259;
+  --tint-red:   #7f1d1d33;
+
+  --radius-sm:   4px;   /* inline code, the progress bar */
+  --radius-md:   6px;   /* inputs, buttons, inset panels */
+  --radius-lg:   8px;   /* option buttons, stat cards */
+  --radius-xl:   10px;  /* cards and table wrappers */
+  --radius-pill: 999px;
+  --font: 'Segoe UI', system-ui, sans-serif;
+}
+
+/* The spinner rotates forever and cards fade in and out; honour a stated
+   preference for less motion across every page. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Keyboard focus must be visible everywhere; a border-colour shift alone is
+   easy to miss and buttons had no focus style at all. */
+:focus-visible {
+  outline: 2px solid var(--accent-text);
+  outline-offset: 2px;
+}
+
+/* State utility: JS toggles this instead of writing style strings, so the
+   element keeps whatever display its own rules give it. */
+.hidden { display: none !important; }
+
+/* Visible to assistive technology only. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* ── Shared feedback ── */
+.inline-error {
+  display: none;
+  background: var(--tint-red);
+  border: 1px solid var(--red);
+  border-radius: var(--radius-md);
+  padding: 0.6rem 0.9rem;
+  font-size: 0.85rem;
+  color: var(--badge-red-fg);
+  line-height: 1.5;
+  margin-bottom: 1.25rem;
+}
+.inline-error.visible { display: block; }
+
+/* ── Toast ── */
+.toast {
+  position: fixed;
+  bottom: 1.5rem;
+  right: 1.5rem;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 0.75rem 1.25rem;
+  font-size: 0.875rem;
+  color: var(--text);
+  opacity: 0;
+  transition: opacity 0.3s;
+  pointer-events: none;
+  z-index: 100;
+  max-width: 320px;
+  line-height: 1.4;
+}
+.toast.show { opacity: 1; }
+.toast.success { border-color: var(--green); }
+.toast.error { border-color: var(--badge-red-fg); }
+
+/* ── Difficulty badges ── */
+.badge-easy    { background: var(--badge-green-bg); color: var(--badge-green-fg); }
+.badge-medium  { background: var(--badge-amber-bg); color: var(--badge-amber-fg); }
+.badge-hard    { background: var(--badge-red-bg); color: var(--badge-red-fg); }
+.badge-unknown { background: var(--surface2); color: var(--text-muted); }
+
+/* ── Page chrome (review + sources) ── */
+.page-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  margin-bottom: 1.5rem;
+}
+.page-header h1 { font-size: 1.5rem; font-weight: 700; }
+
+/* One row of cross-page links, used in the review/sources headers and under
+   the quiz setup form. */
+.nav-links { display: flex; gap: 1.25rem; }
+.back-link { color: var(--text-muted); font-size: 0.875rem; text-decoration: none; }
+.back-link:hover { color: var(--accent-text); }
+
+.summary { font-size: 0.825rem; color: var(--text-muted); margin-bottom: 1rem; min-height: 1.2em; }
+
+.state-msg { text-align: center; padding: 3rem 0; color: var(--text-muted); font-size: 0.9rem; }

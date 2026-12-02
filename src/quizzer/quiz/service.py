@@ -1,6 +1,19 @@
 import re as _re
+import sqlite3
+from collections import defaultdict
 from datetime import datetime, timezone
 from typing import Literal
+
+from quizzer.generation.base import LLMClient
+from quizzer.generation.factory import create_llm_client
+from quizzer.ingestion.models import Chunk, Document
+from quizzer.storage.document_repo import DocumentRepository
+from quizzer.storage.question_repo import QuestionRepository
+from quizzer.validation.duplicate_detector import fingerprint
+
+
+class DuplicateQuestionError(ValueError):
+    """An edit would make the question identical to an existing one."""
 
 _STOP = frozenset({
     'the', 'and', 'for', 'that', 'this', 'with', 'are', 'was', 'were',
@@ -18,12 +31,6 @@ def _tokenize(text: str) -> frozenset[str]:
 def _jaccard(a: frozenset, b: frozenset) -> float:
     union = len(a | b)
     return len(a & b) / union if union else 0.0
-
-from quizzer.generation.base import LLMClient
-from quizzer.generation.factory import create_llm_client
-from quizzer.ingestion.models import Chunk, Document
-from quizzer.storage.document_repo import DocumentRepository
-from quizzer.storage.question_repo import QuestionRepository
 
 
 class QuizService:
@@ -66,6 +73,9 @@ class QuizService:
             model=model,
             prompt_version=prompt_version,
         )
+        rates = self.questions.get_hit_rates([item["id"] for item in items])
+        never = {"times_answered": 0, "times_correct": 0, "hit_rate": None}
+        items = [{**item, **rates.get(item["id"], never)} for item in items]
         return items, total
 
     def list_models(self) -> list[str]:
@@ -113,14 +123,21 @@ class QuizService:
         explanation: str,
         difficulty: str,
     ) -> bool:
-        updated = self.questions.update_question(
-            question_id,
-            question=question,
-            options=options,
-            correct_index=correct_index,
-            explanation=explanation,
-            difficulty=difficulty,
-        )
+        try:
+            updated = self.questions.update_question(
+                question_id,
+                question=question,
+                options=options,
+                correct_index=correct_index,
+                explanation=explanation,
+                difficulty=difficulty,
+                # Keep the dedup fingerprint in sync with the new wording.
+                fingerprint=fingerprint(question),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateQuestionError(
+                "Another question with identical text already exists"
+            ) from exc
         if updated:
             self.questions.update_status(question_id, "edited")
         return updated
@@ -191,14 +208,23 @@ class QuizService:
     def import_data(self, payload: dict) -> dict:
         imported = skipped = 0
         errors: list[str] = []
+        # The upsert conflicts on source_path and keeps the existing row's id,
+        # so when this DB already ingested the same article under a different
+        # id, imported questions must be remapped onto the existing document.
+        doc_id_map: dict[str, str] = {}
         for doc_data in payload.get("documents", []):
-            self.documents.upsert(Document(**doc_data))
+            doc = Document(**doc_data)
+            self.documents.upsert(doc)
+            stored = self.documents.get_by_source_path(doc.source_path)
+            if stored is not None:
+                doc_id_map[doc.id] = stored.id
         existing_fps = self.questions.get_all_fingerprints()
         for q in payload.get("questions", []):
+            doc_id = doc_id_map.get(q["source_document_id"], q["source_document_id"])
             try:
                 self.documents.upsert_chunk(Chunk(
                     id=q["source_chunk_id"],
-                    document_id=q["source_document_id"],
+                    document_id=doc_id,
                     content="",
                     word_count=0,
                     chunk_index=0,
@@ -214,7 +240,7 @@ class QuizService:
                     correct_index=q["correct_index"],
                     explanation=q["explanation"],
                     difficulty=q["difficulty"],
-                    source_document_id=q["source_document_id"],
+                    source_document_id=doc_id,
                     source_chunk_id=q["source_chunk_id"],
                     fingerprint=q["fingerprint"],
                     model=q["model"],
@@ -235,25 +261,42 @@ class QuizService:
     ) -> list[dict]:
         rows = self.questions.get_texts_for_similarity(document_ids)
         tokenized = [(r["id"], r["question"], _tokenize(r["question"])) for r in rows]
+
+        # Inverted index: token -> question indices. Two questions can only have
+        # non-zero Jaccard similarity if they share a token, so we score just
+        # those candidate pairs instead of every O(n^2) pair.
+        postings: dict[str, list[int]] = defaultdict(list)
+        for idx, (_id, _q, toks) in enumerate(tokenized):
+            for tok in toks:
+                postings[tok].append(idx)
+
+        candidates: set[tuple[int, int]] = set()
+        for indices in postings.values():
+            for a in range(len(indices)):
+                for b in range(a + 1, len(indices)):
+                    candidates.add((indices[a], indices[b]))
+
         pairs: list[dict] = []
-        for i, (id_a, q_a, tok_a) in enumerate(tokenized):
-            for id_b, q_b, tok_b in tokenized[i + 1:]:
-                sim = _jaccard(tok_a, tok_b)
-                if sim >= threshold:
-                    pairs.append({
-                        "id_a": id_a,
-                        "question_a": q_a,
-                        "id_b": id_b,
-                        "question_b": q_b,
-                        "similarity": round(sim, 3),
-                    })
-        pairs.sort(key=lambda p: p["similarity"], reverse=True)
+        for i, j in candidates:
+            id_a, q_a, tok_a = tokenized[i]
+            id_b, q_b, tok_b = tokenized[j]
+            sim = _jaccard(tok_a, tok_b)
+            if sim >= threshold:
+                pairs.append({
+                    "id_a": id_a,
+                    "question_a": q_a,
+                    "id_b": id_b,
+                    "question_b": q_b,
+                    "similarity": round(sim, 3),
+                })
+        # Deterministic ordering: strongest first, then by id for ties.
+        pairs.sort(key=lambda p: (-p["similarity"], p["id_a"], p["id_b"]))
         return pairs
 
     def health(self) -> dict:
         db_ok = True
         try:
-            self.questions.get_all_fingerprints()
+            self.questions.ping()
         except Exception:
             db_ok = False
 

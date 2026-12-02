@@ -12,6 +12,23 @@ class QuestionSummary(BaseModel):
     status: str
 
 
+class QuestionListItem(QuestionSummary):
+    """A row of the review list.
+
+    Carries the answer and provenance the review UI needs so it does not have
+    to fetch /answer and /{id} for every item. Never used by the quiz
+    endpoints, which must not reveal correct_index.
+    """
+
+    correct_index: int
+    explanation: str
+    model: str
+    prompt_version: str
+    times_answered: int = 0
+    times_correct: int = 0
+    hit_rate: float | None = None
+
+
 class QuestionDetail(BaseModel):
     id: str
     question: str
@@ -87,7 +104,7 @@ class HealthResponse(BaseModel):
 
 
 class PaginatedQuestions(BaseModel):
-    items: list[QuestionSummary]
+    items: list[QuestionListItem]
     total: int
     limit: int
     offset: int
@@ -112,7 +129,7 @@ class ExportDocument(BaseModel):
 class ExportQuestion(BaseModel):
     id: str
     question: str
-    options: list[str]
+    options: list[str] = Field(..., min_length=4, max_length=4)
     correct_index: int
     explanation: str
     difficulty: str
@@ -188,6 +205,7 @@ class QuizAnswerRecord(BaseModel):
 class QuizSessionDetail(BaseModel):
     id: str
     question_count: int
+    question_ids: list[str] | None = None  # None for pre-migration sessions
     difficulty: str | None
     tag: str | None
     document_ids: list[str] | None

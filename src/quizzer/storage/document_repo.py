@@ -1,13 +1,17 @@
 import json
 import sqlite3
 
-from quizzer.database import get_connection
+from quizzer.database import get_shared_connection
 from quizzer.ingestion.models import Chunk, Document
 
 
 class DocumentRepository:
     def __init__(self, conn: sqlite3.Connection | None = None) -> None:
-        self._conn = conn or get_connection()
+        self._explicit_conn = conn
+
+    @property
+    def _conn(self) -> sqlite3.Connection:
+        return self._explicit_conn if self._explicit_conn is not None else get_shared_connection()
 
     def upsert(self, doc: Document) -> None:
         self._conn.execute(
@@ -51,6 +55,26 @@ class DocumentRepository:
             ),
         )
         self._conn.commit()
+
+    def delete_orphan_chunks(self, document_id: str) -> int:
+        """Delete this document's chunks that no question references.
+
+        Re-ingesting inserts a fresh set of chunk rows; without this cleanup the
+        old set accumulates and inflates chunk/word counts. Chunks referenced by
+        existing questions are kept so their FK stays valid.
+        """
+        cur = self._conn.execute(
+            """
+            DELETE FROM chunks
+            WHERE document_id = ?
+              AND NOT EXISTS (
+                  SELECT 1 FROM questions WHERE questions.source_chunk_id = chunks.id
+              )
+            """,
+            (document_id,),
+        )
+        self._conn.commit()
+        return cur.rowcount
 
     def get_by_source_path(self, source_path: str) -> Document | None:
         row = self._conn.execute(

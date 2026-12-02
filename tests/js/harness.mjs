@@ -1,0 +1,151 @@
+// Shared jsdom harness for the three static pages.
+//
+// The pages are plain HTML + classic scripts served by StaticFiles, so a test
+// "boots" one by parsing its HTML in jsdom with a stubbed `fetch`. Any
+// `<script src>` is inlined from disk first, which keeps the harness working
+// whether a page carries its JS inline or in a separate file.
+
+import { readFileSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { JSDOM, VirtualConsole } from 'jsdom';
+
+const HERE = dirname(fileURLToPath(import.meta.url));
+export const STATIC_ROOT = resolve(HERE, '../../src/quizzer/quiz/static');
+
+const SCRIPT_TAG = /<script\b([^>]*)\bsrc=["']([^"']+)["']([^>]*)><\/script>/gi;
+
+function inlineScripts(html, htmlDir) {
+  return html.replace(SCRIPT_TAG, (_match, before, src, after) => {
+    const attrs = `${before} ${after}`;
+    const path = src.startsWith('/') ? join(STATIC_ROOT, src) : join(htmlDir, src);
+    const source = readFileSync(path, 'utf8');
+    // jsdom has no module loader; extracted page scripts are classic scripts.
+    const kept = attrs.replace(/\btype=["'][^"']*["']/gi, '').trim();
+    return `<script ${kept}>\n${source}\n</script>`;
+  });
+}
+
+/** Wrap a body with an explicit HTTP status for a route responder. */
+export function reply(status, body) {
+  return { __reply: true, status, body };
+}
+
+// '*' matches one path segment, '**' matches any run of characters. '**' is
+// parked on a placeholder first so the single-'*' pass cannot eat half of it.
+const DOUBLE_STAR = '\u0001';
+
+function globToRegExp(pattern) {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  const expanded = escaped
+    .replace(/\*\*/g, DOUBLE_STAR)
+    .replace(/\*/g, '[^/]*')
+    .replace(new RegExp(DOUBLE_STAR, 'g'), '.*');
+  return new RegExp(`^${expanded}$`);
+}
+
+function matchRoute(routes, key) {
+  if (Object.hasOwn(routes, key)) return routes[key];
+  for (const [pattern, responder] of Object.entries(routes)) {
+    if (pattern.includes('*') && globToRegExp(pattern).test(key)) return responder;
+  }
+  return undefined;
+}
+
+function installFetch(window, routes, calls) {
+  window.fetch = (input, init = {}) => {
+    const url = String(input);
+    const method = (init.method || 'GET').toUpperCase();
+    const path = url.startsWith('http') ? new URL(url).pathname : url.split('?')[0];
+    const body = init.body ? JSON.parse(init.body) : undefined;
+    calls.push({ method, url, path, body });
+
+    const responder = matchRoute(routes, `${method} ${path}`);
+    if (responder === undefined) {
+      return Promise.reject(new Error(`No stubbed route for ${method} ${path}`));
+    }
+
+    let result = typeof responder === 'function' ? responder({ url, method, body, path }) : responder;
+    let status = 200;
+    if (result && result.__reply) {
+      status = result.status;
+      result = result.body;
+    }
+    return Promise.resolve({
+      ok: status >= 200 && status < 300,
+      status,
+      json: () => Promise.resolve(result),
+      text: () => Promise.resolve(typeof result === 'string' ? result : JSON.stringify(result)),
+    });
+  };
+}
+
+/**
+ * Boot a static page in jsdom.
+ *
+ * @param {string} relPath  page path under the static root, e.g. 'review/index.html'
+ * @param {object} options
+ * @param {object} options.routes    map of "METHOD /path" (glob-able with *) to response bodies
+ * @param {boolean} options.confirm  what window.confirm should return (default true)
+ */
+export async function loadPage(relPath, { routes = {}, confirm = true } = {}) {
+  const htmlPath = join(STATIC_ROOT, relPath);
+  const html = inlineScripts(readFileSync(htmlPath, 'utf8'), dirname(htmlPath));
+
+  const calls = [];
+  const errors = [];
+  const alerts = [];
+  const confirms = [];
+
+  const virtualConsole = new VirtualConsole();
+  virtualConsole.on('jsdomError', (err) => errors.push(err));
+
+  const dom = new JSDOM(html, {
+    url: 'http://localhost/',
+    runScripts: 'dangerously',
+    virtualConsole,
+    beforeParse(window) {
+      installFetch(window, routes, calls);
+      window.scrollTo = () => {};
+      window.alert = (msg) => { alerts.push(String(msg)); };
+      window.confirm = (msg) => { confirms.push(String(msg)); return confirm; };
+    },
+  });
+
+  const page = {
+    dom,
+    window: dom.window,
+    document: dom.window.document,
+    calls,
+    errors,
+    alerts,
+    confirms,
+    $: (sel) => dom.window.document.querySelector(sel),
+    $$: (sel) => [...dom.window.document.querySelectorAll(sel)],
+    text: (sel) => dom.window.document.querySelector(sel)?.textContent?.trim(),
+    /** Let pending promises and zero-delay timers settle. */
+    flush: async (turns = 6) => {
+      for (let i = 0; i < turns; i++) await new Promise((r) => setTimeout(r, 0));
+    },
+    /** Wait for a real timer (the review page fades cards out over 200ms). */
+    wait: (ms) => new Promise((r) => setTimeout(r, ms)),
+    close: () => dom.window.close(),
+  };
+
+  await page.flush();
+  return page;
+}
+
+/** Build `n` question objects shaped like the API's QuestionSummary. */
+export function makeQuestions(n, overrides = {}) {
+  return Array.from({ length: n }, (_, i) => ({
+    id: `Q${i + 1}`,
+    question: `Question ${i + 1}?`,
+    options: ['Alpha', 'Bravo', 'Charlie', 'Delta'],
+    difficulty: 'medium',
+    source_document_id: 'DOC1',
+    status: 'generated',
+    ...overrides,
+  }));
+}
