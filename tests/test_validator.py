@@ -1,4 +1,6 @@
 
+from typing import Any
+
 from quizzer.generation.models import RawMCQ
 from quizzer.validation.duplicate_detector import fingerprint, is_duplicate
 from quizzer.validation.normalizer import normalize_mcq
@@ -6,7 +8,7 @@ from quizzer.validation.schema_validator import validate_mcq
 
 
 def _make_mcq(**overrides) -> RawMCQ:
-    base = dict(
+    base: dict[str, Any] = dict(
         question="What is the main advantage of consistent hashing?",
         options=[
             "Minimizes data replication",

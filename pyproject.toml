@@ -19,7 +19,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.2.0", "pytest-asyncio>=0.23.0", "httpx>=0.27.0", "ruff>=0.4.0"]
+dev = ["pytest>=8.2.0", "pytest-asyncio>=0.23.0", "httpx>=0.27.0", "ruff>=0.4.0", "ty>=1.0.0"]
 preprocessing = ["beautifulsoup4>=4.12.0", "markdownify>=0.13.0"]
 
 [tool.hatch.build.targets.wheel]
@@ -31,3 +31,12 @@ asyncio_mode = "auto"
 
 [tool.ruff]
 line-length = 100
+
+[tool.ty.environment]
+python-version = "3.11"
+# tests/test_html_to_md.py puts scripts/ on sys.path to import html_to_md.
+extra-paths = ["scripts"]
+
+[tool.ty.analysis]
+# Provided by the optional "preprocessing" extra, used only by scripts/html_to_md.py.
+allowed-unresolved-imports = ["bs4", "markdownify"]

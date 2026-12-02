@@ -96,8 +96,11 @@ def test_quiz_page_centres_without_clipping_tall_content():
     """align-items:center on a flex body pushes the top of an over-tall card
     out of scroll reach; auto margins on the child centre without clipping."""
     css = (STATIC_DIR / "css" / "quiz.css").read_text(encoding="utf-8")
-    body = re.search(r"^body \{(.*?)\}", css, re.S | re.M).group(1)
-    app = re.search(r"^#app \{(.*?)\}", css, re.S | re.M).group(1)
+    body_match = re.search(r"^body \{(.*?)\}", css, re.S | re.M)
+    app_match = re.search(r"^#app \{(.*?)\}", css, re.S | re.M)
+    assert body_match is not None and app_match is not None
+    body = body_match.group(1)
+    app = app_match.group(1)
 
     assert "align-items: center" not in body
     assert "justify-content: center" not in body

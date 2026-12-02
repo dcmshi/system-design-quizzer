@@ -296,7 +296,7 @@ def test_review_for_question_outside_session_is_rejected(srs_client, monkeypatch
     """Only questions dealt into the SRS session may be reviewed against it."""
     client, q_id = srs_client
     import quizzer.quiz.deps as deps
-    conn = deps._srs_service._questions._conn
+    conn = deps.get_srs_service()._questions._conn
 
     session_id = client.post("/api/v1/srs/sessions", json={"n": 10}).json()["session_id"]
 
@@ -334,7 +334,7 @@ def test_legacy_srs_session_without_question_ids_still_accepts_reviews(srs_clien
     """Sessions created before the question_ids column existed must keep working."""
     client, q_id = srs_client
     import quizzer.quiz.deps as deps
-    conn = deps._srs_service._questions._conn
+    conn = deps.get_srs_service()._questions._conn
     legacy_id = str(ULID())
     conn.execute(
         "INSERT INTO srs_sessions (id, question_count, started_at) VALUES (?, ?, ?)",
